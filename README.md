@@ -1,6 +1,26 @@
-# 周转箱码标复印优先序
+# 印房留签坏码复扫放行
 
-迁羽剧场巡演道具仓的纯后端工作流。把条码对比度、褶皱面积、扫码延迟和涂胶龄关联到标签重印结论。供装车岗按重印风险派单，保留弱分类器权重和漏判结果。
+印房质检的纯后端工作流。一批留签按**码枪型号**统计坏码占比的上下界，未复扫的签也计入；上界严格超过 10% 的型号改送复扫。晚到的扫码纠错会暂停引用了旧结论的在用放行版本，重印照常派单；只有覆盖了全部已到事件、且重新达标的重算才能发布新版本恢复留签。
+
+## 业务规则
+
+1. **上下界口径（同批、同一码枪型号的全部留签，未复扫也算进去）**
+   - 下界 = 已确认坏码数 / 留签总数
+   - 上界 = （已确认坏码数 + 未复扫签数）/ 留签总数
+   - 一枚都没复扫的型号上界为 100%，不可能直接放行。
+2. **10% 闸门**：型号上界**严格大于**阈值（默认 10%，恰好 10.000% 算达标）即改送复扫；全部型号达标才允许发布放行版本。
+3. **晚到纠错**：扫码事件是只追加账本。纠错推翻某个在用版本引用过的结论时，该版本对这枚签所属型号的留签立即转为暂停（`suspended`），其它型号照常。
+4. **重印照派**：只要当前有效结论是坏码就下重印单，型号暂停不影响重印；坏→好的纠错不会撤销已合法派出的重印单。
+5. **水位线闸门**：重算在批次行锁内读取 `last_event_seq` 并写入评测水位线；发布在同一把锁内重算。任何漏掉纠错的重算其水位线都落后于当前批次，无法通过发布，因此**漏纠错的重算不得恢复留签**。
+6. **版本与回读**：新达标版本发布后旧版本转为 `superseded`。可回读每个版本的原放行依据（评测、引用的扫码事件序列号、各型号上下界）和每枚签眼下的去向与完整轨迹。
+
+## 架构
+
+- FastAPI + PostgreSQL，同步事务型工作流，无消息队列与后台 worker。
+- 同批次的一切写入在一个事务内对 `batches` 行加 `SELECT … FOR UPDATE`（并以 `pg_advisory_xact_lock` 覆盖建档前的空行场景），把"纠错与发布"完全串行化。
+- 领域规则是无 IO 的纯函数（`src/domain/`），持久化走仓储协议（`src/models/base.py`），有两个适配器：
+  - `PostgresRepository`：生产实现。
+  - `MemoryRepository`：每批次可重入锁，语义对齐行锁，供无数据库测试和真实线程并发测试使用。
 
 ## 本机启动
 
@@ -11,57 +31,55 @@ curl --fail http://127.0.0.1:18242/healthz
 curl --fail http://127.0.0.1:18242/api/workflow
 ```
 
-直接访问 API 使用端口 19242，通过网关使用 18242，PostgreSQL 映射至 17742。所有对外端口绑定到回环地址。`/openapi.json` 提供请求与响应结构。Redis、PostgreSQL、API、后台作业和 Nginx 网关各自带健康检查。
+直接访问 API 用端口 19242，经网关用 18242，PostgreSQL 映射到 17742，均绑定回环地址。`SEED_DEMO=true` 时启动会装载一个覆盖完整生命周期的演示批次 `print-batch-demo-Z17` 与三种角色。
 
-首次启动会按 `SEED_DEMO=true` 准备 `tour-tote-Z17.csv` 的合成观测及三种角色。可在容器里执行 `docker compose exec -T backend python -m scripts.seed_demo` 重跑装载。密码 `Local-tote-2026!` 仅供本地演示。非演示部署应设置独立的 `JWT_SECRET` 和 `POSTGRES_PASSWORD`，禁用 `SEED_DEMO`，并按部署环境配置 TLS。手工清理使用 `docker compose down`。只有明确要清除本地数据时才加 `-v`。
-
-| 用户 | 角色权限 |
+| 用户 | 角色 |
 |---|---|
-| analyst | 导入观测、提交计算、浏览并下载已发布产物 |
-| reviewer | 审核门槛、记录最终结论、读取审计、下载已发布产物 |
-| reader | 查看观测、运行摘要和已发布产物 |
+| analyst | 建档、录入复扫、提交纠错与重算、履约重印 |
+| reviewer | 发布放行版本、读取审计 |
+| reader | 只读回读 |
 
-## 按班次交接
+## API 一览
 
-1. 分析员在 08:30 从 `POST /api/auth/login` 获得令牌。
-2. 值班员通过 `GET /api/tote-labels` 定位 `tour-tote-Z17.csv`。自有批次通过 `POST /api/tote-labels` 以名称和 JSON 行导入。CSV 文件通过 `POST /api/tote-labels/csv?name=<文件名>` 上传，请求类型为 `text/csv`。
-3. 通过 `POST /api/runs` 提交 `dataset_id` 及可选 `parameters`。重复请求复用 `Idempotency-Key`。
-4. 运行从 `queued` 进入 `running`，最终保存 `succeeded` 或 `failed`。使用 `GET /api/runs/{id}` 获取结果。通过 `GET /api/runs/{id}/triage` 分页取得待复核项。
-5. 审核员检查 自适应提升分类 指标 `holdout_f1`。门槛为 ≥ 0.65，低质量输出只能拒绝。
-6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
-7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
+| 方法与路径 | 角色 | 说明 |
+|---|---|---|
+| `POST /api/auth/login` | 公开 | 换取 JWT |
+| `POST /api/batches` | analyst | 建批次（签码批次内唯一，带码枪型号） |
+| `GET /api/batches` / `/{id}` | 登录 | 批次列表与详情 |
+| `PUT /api/batches/{id}/labels/{code}/scan` | analyst | 首次复扫录入（ok/bad） |
+| `PUT /api/batches/{id}/labels/{code}/correction` | analyst | 晚到纠错，必须改变原结论 |
+| `POST /api/batches/{id}/evaluations` | analyst | 重算，返回各型号上下界与闸门结论 |
+| `POST /api/batches/{id}/releases` | reviewer | 达标才发布新版本，否则 409 |
+| `GET /api/batches/{id}/releases` / `/{version}` | 登录 | 版本列表 / 单版本放行依据与去向 |
+| `GET /api/batches/{id}/model-status` | 登录 | 各型号实时上下界、闸门与暂停标记 |
+| `GET /api/batches/{id}/labels` / `/{code}` | 登录 | 签去向列表 / 单签完整轨迹 |
+| `GET /api/batches/{id}/reprints` | 登录 | 重印单队列 |
+| `POST /api/batches/{id}/reprints/{rid}/fulfill` | analyst | 重印履约 |
+| `GET /api/audit` | reviewer | 审计事件 |
 
-登录请求样例
+## 测试
 
 ```bash
-curl --fail http://127.0.0.1:18242/api/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"username":"analyst","password":"Local-tote-2026!"}'
+cd backend
+pip install -r requirements-dev.txt
+# 无需数据库：领域规则、服务工作流、HTTP 全流程、真实线程并发
+REPOSITORY_BACKEND=memory JWT_SECRET=$(python -c "print('a'*48)") python -m pytest
 ```
 
-后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一，重复上传相同内容返回同一批次 ID。
+并发正确性由 `tests/test_concurrency.py` 用真实线程验证：发布与纠错同时发起时，要么纠错先提交导致发布因闸门失败、要么发布先提交后被纠错暂停，绝不出现"发布成功且纠错丢失"或"在用版本未暂停"。
 
-## 观测与算法
+同一套仓储契约测试（`tests/test_repository_contract.py`）在提供 `TEST_DATABASE_URL` 时会额外对真实 PostgreSQL 执行：
 
-每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
+```bash
+TEST_DATABASE_URL=postgresql://lab:local-lab-only@127.0.0.1:17742/lab python -m pytest
+```
 
-| 字段 | 输入范围 |
-|---|---|
-| `contrast` | 0–100 |
-| `wrinkle_pct` | 0–100 |
-| `scan_ms` | 20–2500 |
-| `print_age` | 0–700 |
-| `relabel` | 0–1 |
+## 源码地图
 
-调优字段为 `rounds`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
-
-## 源码
-
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
-- `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
-
-本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
+- `src/domain/stats.py`：坏码率上下界与 10% 闸门纯函数。
+- `src/domain/lifecycle.py`：版本暂停/取代状态机、单签去向优先级、引用命中与水位线判定。
+- `src/services/`：`batches`、`scanning`（复扫/纠错/重印派单）、`releases`（重算/发布/回读）、`labels`、`reprints`。
+- `src/models/`：仓储协议与 Postgres、内存两个适配器。
+- `migrations/`：表结构、约束与索引。
 
 License: MIT

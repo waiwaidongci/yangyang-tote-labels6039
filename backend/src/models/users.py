@@ -1,22 +1,15 @@
 from uuid import uuid4
 
+from src.models import get_repository
+
 
 def by_username(conn, username):
-    return conn.execute(
-        "SELECT id, username, role, password_hash FROM users WHERE username=%s AND active",
-        (username,),
-    ).fetchone()
+    return get_repository().user_by_username(username)
 
 
 def by_id(conn, user_id):
-    return conn.execute(
-        "SELECT id, username, role FROM users WHERE id=%s AND active", (user_id,),
-    ).fetchone()
+    return get_repository().user_by_id(user_id)
 
 
 def insert(conn, username, role, digest):
-    conn.execute(
-        "INSERT INTO users(id, username, role, password_hash) VALUES (%s,%s,%s,%s) "
-        "ON CONFLICT(username) DO NOTHING",
-        (uuid4(), username, role, digest),
-    )
+    get_repository().insert_user(str(uuid4()), username, role, digest)

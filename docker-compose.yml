@@ -1,11 +1,10 @@
-name: yangyang-tote-labels
+name: print-room-label-rescan
 
 x-runtime: &runtime
-  image: yangyang-tote-labels-api:local
+  image: print-room-label-rescan-api:local
   init: true
   environment:
     DATABASE_URL: "postgresql://lab:${POSTGRES_PASSWORD:-local-lab-only}@db:5432/lab"
-    REDIS_URL: redis://redis:6379/0
     JWT_SECRET: ${JWT_SECRET:-}
     SEED_DEMO: ${SEED_DEMO:-false}
     DEMO_PASSWORD: ${DEMO_PASSWORD:-}
@@ -14,35 +13,20 @@ services:
   backend:
     <<: *runtime
     build: ./backend
-    container_name: ${COMPOSE_PROJECT_NAME:-yangyang-tote-labels}-backend
+    container_name: ${COMPOSE_PROJECT_NAME:-print-room-label-rescan}-backend
     ports:
       - "127.0.0.1:${BACKEND_PORT:-19242}:8000"
     depends_on:
       db: { condition: service_healthy }
-      redis: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()"]
       start_period: 4s
       interval: 2s
       timeout: 3s
       retries: 20
-  worker:
-    <<: *runtime
-    container_name: ${COMPOSE_PROJECT_NAME:-yangyang-tote-labels}-worker
-    command: ["python", "-m", "src.worker"]
-    depends_on:
-      db: { condition: service_healthy }
-      redis: { condition: service_healthy }
-      backend: { condition: service_healthy }
-    healthcheck:
-      test: ["CMD", "python", "-c", "from pathlib import Path; import time; assert time.time()-Path('/tmp/worker-heartbeat').stat().st_mtime<30"]
-      interval: 2s
-      timeout: 2s
-      retries: 12
-      start_period: 3s
   db:
     image: postgres:16-alpine
-    container_name: ${COMPOSE_PROJECT_NAME:-yangyang-tote-labels}-db
+    container_name: ${COMPOSE_PROJECT_NAME:-print-room-label-rescan}-db
     environment:
       POSTGRES_USER: lab
       POSTGRES_DB: lab
@@ -56,20 +40,9 @@ services:
       interval: 2s
       timeout: 2s
       retries: 20
-  redis:
-    image: redis:7-alpine
-    container_name: ${COMPOSE_PROJECT_NAME:-yangyang-tote-labels}-redis
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis_state:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      timeout: 2s
-      retries: 15
   gateway:
     image: nginx:1.27-alpine
-    container_name: ${COMPOSE_PROJECT_NAME:-yangyang-tote-labels}-gateway
+    container_name: ${COMPOSE_PROJECT_NAME:-print-room-label-rescan}-gateway
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-18242}:8080"
     volumes:
@@ -84,4 +57,3 @@ services:
 
 volumes:
   postgres_state:
-  redis_state:

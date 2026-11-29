@@ -1,15 +1,14 @@
 from typing import Annotated
-from uuid import UUID
 
 import jwt
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from src.database import pool
 from src.enums import Role
 from src.errors import Problem
-from src.models.users import by_id
+from src.models import get_repository
 from src.security import read_token
+from uuid import UUID
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -22,8 +21,7 @@ def current_user(credentials: Annotated[HTTPAuthorizationCredentials | None, Dep
         user_id = UUID(read_token(credentials.credentials))
     except (jwt.InvalidTokenError, ValueError):
         raise Problem(401, "invalid_token", "Token is invalid or expired.") from None
-    with pool.connection() as conn:
-        user = by_id(conn, user_id)
+    user = get_repository().user_by_id(str(user_id))
     if user is None:
         raise Problem(401, "account_inactive", "Account is unavailable.")
     return user

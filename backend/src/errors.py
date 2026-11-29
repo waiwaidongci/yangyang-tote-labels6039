@@ -1,8 +1,5 @@
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from redis.exceptions import RedisError
-from psycopg import OperationalError
-from psycopg_pool import PoolTimeout
 
 
 class Problem(Exception):
@@ -22,10 +19,16 @@ async def problem_response(request: Request, error: Problem) -> JSONResponse:
 
 
 async def unavailable(request: Request, _error) -> JSONResponse:
-    return await problem_response(request, Problem(503, "dependency_unavailable", "Storage is temporarily unavailable."))
+    return await problem_response(request, Problem(503, "dependency_unavailable",
+                                                   "Storage is temporarily unavailable."))
 
 
 def configure_errors(app) -> None:
     app.add_exception_handler(Problem, problem_response)
-    for error in (RedisError, OperationalError, PoolTimeout):
+    try:
+        from psycopg import OperationalError
+        from psycopg_pool import PoolTimeout
+    except ModuleNotFoundError:
+        return
+    for error in (OperationalError, PoolTimeout):
         app.add_exception_handler(error, unavailable)
